@@ -92,3 +92,21 @@ def test_optimization_with_pass_checkpointing():
     assert all(parameter.grad is None and torch.equal(parameter, initial)
                for parameter, initial in zip(model.backbone.parameters(), weights_before))
     assert check_loop(model.eval(), ids[:1])["first_pass_max_error"] == 0
+
+
+def test_bridge_learns_and_preserves_single_pass():
+    assert make_loop(mode="spin", rotate_first=True).bridge is None
+    model = make_loop(mode="spin", bridge_rank=4).train()
+    assert model.bridge is not None
+    ids = torch.tensor([[1, 4, 7, 8, 3], [1, 5, 6, 0, 0]])
+    labels = torch.tensor([[-100, -100, 7, 8, 3], [-100, -100, 6, -100, -100]])
+    batch = (ids, labels, ids.ne(0).long())
+    optimizer = torch.optim.AdamW(model.adapters.parameters(), lr=0.05)
+    for _ in range(4):
+        optimizer.zero_grad(set_to_none=True)
+        loss_sum(model, batch, 2).backward()
+        optimizer.step()
+    assert model.bridge.up.abs().sum().item() > 0
+    model.eval()
+    with torch.no_grad():
+        assert not torch.allclose(model(ids[:1], depth=2).logits, model(ids[:1], depth=2, alpha=0).logits)

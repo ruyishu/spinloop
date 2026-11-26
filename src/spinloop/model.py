@@ -55,6 +55,25 @@ class LoRA(nn.Module):
         return delta.to(x.dtype)
 
 
+class Bridge(nn.Module):
+    """Zero-initialized low-rank projection mapping normalized final residual to embedding space."""
+
+    def __init__(self, hidden, rank):
+        super().__init__()
+        if rank < 1:
+            raise ValueError("Bridge rank must be positive")
+        self.down = nn.Parameter(torch.empty(rank, hidden))
+        self.up = nn.Parameter(torch.zeros(hidden, rank))
+        nn.init.kaiming_uniform_(self.down, a=5 ** 0.5)
+
+    def forward(self, residual):
+        with torch.autocast(residual.device.type, enabled=False):
+            x = residual.float()
+            rms = x.square().mean(-1, keepdim=True).clamp_min(1e-12).sqrt()
+            normed = x / (rms + 1e-6)
+            return F.linear(F.linear(normed, self.down.float()), self.up.float())
+
+
 @dataclass
 class PassState:
     factor: int
@@ -70,7 +89,7 @@ class LoopOutput:
 
 class SpinLoop(nn.Module):
     def __init__(self, backbone, mode="spin", block=16, rank_q=3, rank_v=None,
-                 alpha=1.0, rotate_first=False, checkpoint_passes=False):
+                 alpha=1.0, rotate_first=False, checkpoint_passes=False, bridge_rank=16):
         super().__init__()
         if backbone.config.model_type != "qwen3":
             raise ValueError("SpinLoop supports the dense text Qwen3 architecture")
@@ -78,6 +97,8 @@ class SpinLoop(nn.Module):
             raise ValueError(f"Unknown adapter mode: {mode}")
         if rotate_first and mode not in {"spin", "fixed-spin"}:
             raise ValueError("rotate_first requires a rotation adapter")
+        if bridge_rank < 0:
+            raise ValueError("bridge_rank must be non-negative")
         self.backbone = backbone.requires_grad_(False)
         self.backbone.eval()
         self.mode = mode
@@ -87,9 +108,14 @@ class SpinLoop(nn.Module):
         self.rank_v = rank_v if rank_v is not None else (6 if backbone.config.hidden_size == 2048 else 3)
         self.rotate_first = rotate_first
         self.checkpoint_passes = checkpoint_passes
+        self.bridge_rank = bridge_rank
         self.adapters = nn.ModuleList()
+        self.bridge = None
         self._active = ContextVar("spinloop_pass", default=None)
         self._install_hooks()
+        if bridge_rank > 0 and mode != "none" and not rotate_first:
+            self.bridge = Bridge(backbone.config.hidden_size, bridge_rank)
+            self.adapters.append(self.bridge)
 
     def _install_hooks(self):
         self.backbone.model.norm.register_forward_pre_hook(self._capture_residual)
@@ -128,7 +154,7 @@ class SpinLoop(nn.Module):
 
     def adapter_config(self):
         return {name: getattr(self, name) for name in
-                ("mode", "block", "rank_q", "rank_v", "alpha", "rotate_first")}
+                ("mode", "block", "rank_q", "rank_v", "alpha", "rotate_first", "bridge_rank")}
 
     def depth_factors(self, depth, clamp=None, constant=False, reverse=False):
         if depth < 1 or (self.rotate_first and depth != 1):
@@ -151,7 +177,7 @@ class SpinLoop(nn.Module):
     def prepare_rotations(self, factors):
         if not self.adapters or self.mode == "lora" or max(factors) == 0:
             return {}
-        powers = [adapter.powers(max(factors)) for adapter in self.adapters]
+        powers = [adapter.powers(max(factors)) for adapter in self.adapters if isinstance(adapter, Cayley)]
         return {factor: tuple(table[factor] for table in powers)
                 for factor in set(factors) if factor}
 
@@ -170,13 +196,14 @@ class SpinLoop(nn.Module):
             raise RuntimeError("Cannot capture the Qwen3 residual before the final norm")
         return result.last_hidden_state, state.residual, result.past_key_values
 
-    @staticmethod
-    def _feedback(embeddings, residual, alpha):
-        if alpha == 0:
+    def _feedback(self, embeddings, residual, alpha):
+        if alpha == 0 or (self.bridge_rank > 0 and self.bridge is None):
             return embeddings
         source = embeddings.float()
-        previous = residual.float()
         token_rms = source.square().mean(-1, keepdim=True).sqrt()
+        if self.bridge is not None:
+            return (source + alpha * token_rms * self.bridge(residual)).to(embeddings.dtype)
+        previous = residual.float()
         residual_rms = previous.square().mean(-1, keepdim=True).clamp_min(1e-12).sqrt()
         return (source + alpha * (token_rms / (residual_rms + 1e-6)) * previous).to(embeddings.dtype)
 

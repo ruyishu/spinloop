@@ -61,6 +61,7 @@ def make_parser():
     cmd.add_argument("--block", type=int, default=16)
     cmd.add_argument("--rank-q", type=int, default=3)
     cmd.add_argument("--rank-v", type=int)
+    cmd.add_argument("--bridge-rank", type=int, default=16)
     cmd.add_argument("--alpha", type=float, default=1.0)
     cmd.add_argument("--rotate-first", action="store_true")
     cmd.add_argument("--min-depth", type=int, default=2)

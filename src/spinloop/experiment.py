@@ -94,7 +94,7 @@ def train(args):
     model, tokenizer, device, model_id, revision = runtime(args, {
         "mode": args.mode, "block": args.block, "rank_q": args.rank_q,
         "rank_v": args.rank_v, "alpha": args.alpha, "rotate_first": args.rotate_first,
-        "checkpoint_passes": args.checkpoint_passes,
+        "checkpoint_passes": args.checkpoint_passes, "bridge_rank": args.bridge_rank,
     })
     model.train()
     rows = read_rows(args.data)
